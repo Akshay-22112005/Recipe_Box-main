@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { motion } from "framer-motion";
 import { Plus, X, Save, Loader2 } from "lucide-react";
+import { toast } from "sonner";
 import type { Recipe } from "@/types/recipe";
 import { useMealPlan, useSaveMealPlan } from "@/hooks/useRecipes";
 
@@ -10,6 +11,7 @@ interface MealPlannerProps {
 
 const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const MEALS = ["Breakfast", "Lunch", "Dinner"];
+const LOCAL_STORAGE_KEY = "recipe-box-meal-plan";
 
 function buildEmptyPlan(): Record<string, Record<string, Recipe | null>> {
   const initial: Record<string, Record<string, Recipe | null>> = {};
@@ -20,15 +22,50 @@ function buildEmptyPlan(): Record<string, Record<string, Recipe | null>> {
   return initial;
 }
 
+/** Save the current plan to localStorage as a fallback. */
+function persistToLocalStorage(plan: Record<string, Record<string, Recipe | null>>) {
+  try {
+    const slots: { day: string; meal: string; recipe: Recipe }[] = [];
+    DAYS.forEach((day) => {
+      MEALS.forEach((meal) => {
+        const recipe = plan[day][meal];
+        if (recipe) slots.push({ day, meal, recipe });
+      });
+    });
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(slots));
+  } catch { /* quota exceeded – ignore */ }
+}
+
+/** Load plan from localStorage (used as fallback when server data is unavailable). */
+function loadFromLocalStorage(): Record<string, Record<string, Recipe | null>> | null {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (!raw) return null;
+    const slots: { day: string; meal: string; recipe: Recipe }[] = JSON.parse(raw);
+    if (!Array.isArray(slots) || slots.length === 0) return null;
+    const next = buildEmptyPlan();
+    slots.forEach(({ day, meal, recipe }) => {
+      if (next[day]) next[day][meal] = recipe;
+    });
+    return next;
+  } catch {
+    return null;
+  }
+}
+
 const MealPlanner = ({ recipes }: MealPlannerProps) => {
-  const { data: savedPlan } = useMealPlan();
+  const { data: savedPlan, isError: fetchError } = useMealPlan();
   const saveMutation = useSaveMealPlan();
 
-  const [plan, setPlan] = useState<Record<string, Record<string, Recipe | null>>>(buildEmptyPlan);
+  const [plan, setPlan] = useState<Record<string, Record<string, Recipe | null>>>(() => {
+    // Initialise from localStorage so the plan is visible immediately on refresh,
+    // even before the server responds.
+    return loadFromLocalStorage() ?? buildEmptyPlan();
+  });
   const [dirty, setDirty] = useState(false);
   const [showPicker, setShowPicker] = useState<{ day: string; meal: string } | null>(null);
 
-  // Populate local state from the saved meal plan fetched from the server
+  // When server data arrives, treat it as the source of truth.
   useEffect(() => {
     if (!savedPlan?.slots?.length) return;
     setPlan(() => {
@@ -36,25 +73,36 @@ const MealPlanner = ({ recipes }: MealPlannerProps) => {
       savedPlan.slots.forEach(({ day, meal, recipe }) => {
         if (next[day]) next[day][meal] = recipe;
       });
+      // Keep localStorage in sync with server data
+      persistToLocalStorage(next);
       return next;
     });
     setDirty(false);
   }, [savedPlan]);
 
+  // Show a warning if the server fetch failed so user knows data may be stale.
+  useEffect(() => {
+    if (fetchError) {
+      toast.error("Could not load meal plan from server – showing locally saved data.");
+    }
+  }, [fetchError]);
+
   const assignRecipe = (day: string, meal: string, recipe: Recipe) => {
-    setPlan((prev) => ({
-      ...prev,
-      [day]: { ...prev[day], [meal]: recipe },
-    }));
+    setPlan((prev) => {
+      const next = { ...prev, [day]: { ...prev[day], [meal]: recipe } };
+      persistToLocalStorage(next);
+      return next;
+    });
     setShowPicker(null);
     setDirty(true);
   };
 
   const clearSlot = (day: string, meal: string) => {
-    setPlan((prev) => ({
-      ...prev,
-      [day]: { ...prev[day], [meal]: null },
-    }));
+    setPlan((prev) => {
+      const next = { ...prev, [day]: { ...prev[day], [meal]: null } };
+      persistToLocalStorage(next);
+      return next;
+    });
     setDirty(true);
   };
 
@@ -66,7 +114,16 @@ const MealPlanner = ({ recipes }: MealPlannerProps) => {
         if (recipe) slots.push({ day, meal, recipeId: recipe.id });
       });
     });
-    saveMutation.mutate(slots, { onSuccess: () => setDirty(false) });
+    saveMutation.mutate(slots, {
+      onSuccess: () => {
+        setDirty(false);
+        persistToLocalStorage(plan);
+        toast.success("Meal plan saved!");
+      },
+      onError: () => {
+        toast.error("Failed to save meal plan to server. Your changes are saved locally.");
+      },
+    });
   }, [plan, saveMutation]);
 
   return (
